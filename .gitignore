@@ -1,0 +1,9 @@
+.DS_Store
+DerivedData/
+build/
+.swiftpm/
+xcuserdata/
+*.xcuserstate
+.vendor/bcrypt-main/.build/
+server/.env
+.env
