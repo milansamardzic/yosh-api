@@ -171,6 +171,8 @@ CREATE TABLE IF NOT EXISTS app_secrets (
     id TEXT PRIMARY KEY,
     value BYTEA NOT NULL
 );
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS logo_data BYTEA;
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS avatar_data BYTEA;
 CREATE INDEX IF NOT EXISTS idx_users_company ON users(company_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_hash ON sessions(token_hash);
 CREATE INDEX IF NOT EXISTS idx_agents_company ON agents(company_id);

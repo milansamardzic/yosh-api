@@ -2,9 +2,9 @@ import json
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
 from app import security
@@ -153,6 +153,12 @@ class ScheduleBody(BaseModel):
     enabled: bool = True
 
 
+class SchedulePatch(BaseModel):
+    enabled: bool | None = None
+    markRan: bool = False
+    lastError: str | None = None
+
+
 class ModelBody(BaseModel):
     models: list[dict]
 
@@ -286,8 +292,24 @@ async def logout(person: dict = Depends(viewer), authorization: str | None = Hea
 @app.get("/v1/me")
 async def me(person: dict = Depends(viewer)):
     async with app.state.pool.acquire() as conn:
-        mode = "live" if await company_api_key(conn, person["companyId"]) else "demo"
-    return {**person, "mode": mode}
+        company = await conn.fetchrow(
+            """
+            SELECT name, default_system_prompt, theme, language, logo_data IS NOT NULL AS has_logo, api_key_blob
+            FROM companies WHERE id = $1
+            """,
+            person["companyId"],
+        )
+        key = await security.master_key(conn)
+        live = security.open_secret(key, company["api_key_blob"]) is not None
+    return {
+        **person,
+        "companyName": company["name"],
+        "mode": "live" if live else "demo",
+        "theme": company["theme"],
+        "language": company["language"],
+        "prompt": company["default_system_prompt"] or "",
+        "hasLogo": bool(company["has_logo"]),
+    }
 
 
 async def company_api_key(conn, company_id: str) -> str | None:
@@ -318,6 +340,7 @@ def public_agent(row) -> dict:
         "reportsToId": row["reports_to_id"],
         "persona": row["persona"] or "",
         "accent": row["accent"] or "teal",
+        "hasAvatar": row["avatar_data"] is not None,
     }
 
 
@@ -355,8 +378,7 @@ async def save_agent(agent_id: str | None, body: AgentBody, person: dict):
     for tool in body.tools:
         if tool in TOOLS and tool not in tools and len(tools) < 4:
             tools.append(tool)
-    if not tools:
-        fail(400, "Odaberite barem jedan alat ili MCP.")
+    # An agent may rely only on MCP servers, with no built-in tool.
     visibility = body.visibility if body.visibility in {"PRIVATE", "COMPANY"} else "PRIVATE"
     accent = body.accent if body.accent in ACCENTS else "teal"
     async with app.state.pool.acquire() as conn:
@@ -515,7 +537,34 @@ async def list_conversations(person: dict = Depends(viewer)):
             person["companyId"],
             person["userId"],
         )
-    return [conversation_json(row) for row in rows]
+        return await decorate_conversations(conn, person, rows)
+
+
+async def decorate_conversations(conn, person, rows) -> list[dict]:
+    agents = {
+        row["id"]: row["name"]
+        for row in await conn.fetch("SELECT id, name FROM agents WHERE company_id = $1", person["companyId"])
+    }
+    grouped: dict[str, list[str]] = {}
+    participants = await conn.fetch(
+        """
+        SELECT p.conversation_id, a.name
+        FROM conversation_participants p
+        JOIN agents a ON a.id = p.agent_id
+        WHERE p.company_id = $1
+        ORDER BY p.position
+        """,
+        person["companyId"],
+    )
+    for row in participants:
+        grouped.setdefault(row["conversation_id"], []).append(row["name"])
+    items = []
+    for row in rows:
+        item = conversation_json(row)
+        item["agentName"] = agents.get(row["agent_id"])
+        item["participantNames"] = grouped.get(row["id"], [])
+        items.append(item)
+    return items
 
 
 def conversation_json(row) -> dict:
@@ -541,12 +590,28 @@ async def list_messages(conversation_id: str, person: dict = Depends(viewer)):
         await visible_conversation(conn, person, conversation_id)
         rows = await conn.fetch(
             """
-            SELECT * FROM messages
-            WHERE company_id = $1 AND conversation_id = $2
-            ORDER BY created_at
+            SELECT m.*, a.name AS speaker_name
+            FROM messages m
+            LEFT JOIN agents a ON a.id = m.speaker_agent_id
+            WHERE m.company_id = $1 AND m.conversation_id = $2
+            ORDER BY m.created_at
             """,
             person["companyId"],
             conversation_id,
+        )
+        citations = await conn.fetch(
+            """
+            SELECT * FROM citations
+            WHERE company_id = $1 AND message_id = ANY($2::text[])
+            ORDER BY position
+            """,
+            person["companyId"],
+            [row["id"] for row in rows],
+        )
+    grouped: dict[str, list[dict]] = {}
+    for row in citations:
+        grouped.setdefault(row["message_id"], []).append(
+            {"id": row["id"], "title": row["title"], "uri": row["uri"], "snippet": row["snippet"]}
         )
     return [
         {
@@ -555,7 +620,9 @@ async def list_messages(conversation_id: str, person: dict = Depends(viewer)):
             "role": row["role"],
             "content": row["content"],
             "speakerAgentId": row["speaker_agent_id"],
+            "speakerName": row["speaker_name"],
             "createdAt": row["created_at"],
+            "citations": grouped.get(row["id"], []),
         }
         for row in rows
     ]
@@ -594,7 +661,7 @@ async def update_conversation(conversation_id: str, body: ConversationBody, pers
             person["companyId"],
         )
         row = await visible_conversation(conn, person, conversation_id)
-    return conversation_json(row)
+        return (await decorate_conversations(conn, person, [row]))[0]
 
 
 @app.delete("/v1/conversations/{conversation_id}")
@@ -667,7 +734,7 @@ async def fork_conversation(conversation_id: str, person: dict = Depends(viewer)
                     message["created_at"],
                 )
         row = await visible_conversation(conn, person, new_id)
-    return conversation_json(row)
+        return (await decorate_conversations(conn, person, [row]))[0]
 
 
 @app.post("/v1/chat")
@@ -747,7 +814,13 @@ async def chat(body: ChatBody, person: dict = Depends(viewer)):
                 if len(agents) > 1:
                     yield event("speaker", {"name": agent["name"]})
                 instructions = (company["default_system_prompt"] or "").strip() + "\n\n" + (agent["system_prompt"] or "")
-                reply, usage = await speak(api_key, agent, company["collection_id"], instructions, payload, conversation_id, person["userId"])
+                if api_key:
+                    reply, usage = await speak(
+                        api_key, agent, company["collection_id"], instructions, payload, conversation_id, person["userId"], conn
+                    )
+                else:
+                    reply, usage = await demo_reply(conn, person, payload[-1]["content"])
+                yield event("delta", {"text": reply})
                 await conn.execute(
                     """
                     INSERT INTO messages (id, company_id, conversation_id, role, content, speaker_agent_id, created_at)
@@ -797,7 +870,7 @@ def event(name: str, payload: dict) -> str:
     return f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-async def speak(api_key, agent, collection_id, instructions, payload, conversation_id, user_id):
+async def speak(api_key, agent, collection_id, instructions, payload, conversation_id, user_id, conn):
     if not api_key:
         text = "Lokalna simulacija. xAI nije pozvan jer ključ nije sačuvan na serveru.\n\n" + payload[-1]["content"][:500]
         return text, {"input": len(payload[-1]["content"]), "output": len(text), "cached": 0, "total": 0, "ticks": len(text) * 15 * 10_000}
@@ -812,6 +885,31 @@ async def speak(api_key, agent, collection_id, instructions, payload, conversati
             tools.append({"type": "x_search"})
         elif name == "code_interpreter":
             tools.append({"type": "code_interpreter"})
+    servers = await conn.fetch(
+        """
+        SELECT * FROM mcp_servers
+        WHERE company_id = $1 AND (agent_id IS NULL OR agent_id = $2)
+        ORDER BY CASE WHEN agent_id IS NULL THEN 0 ELSE 1 END, label
+        """,
+        agent["company_id"],
+        agent["id"],
+    )
+    master = await security.master_key(conn)
+    for row in servers:
+        item = {"type": "mcp", "server_url": row["url"], "server_label": row["label"]}
+        if row["description"]:
+            item["server_description"] = row["description"]
+        raw_allowed = row["allowed_tools"] or ""
+        try:
+            allowed = json.loads(raw_allowed)
+        except json.JSONDecodeError:
+            allowed = [part.strip() for part in raw_allowed.split(",") if part.strip()]
+        if isinstance(allowed, list) and allowed:
+            item["allowed_tools"] = allowed
+        token = security.open_secret(master, row["authorization_blob"])
+        if token:
+            item["authorization"] = token
+        tools.append(item)
     body = {
         "model": agent["model"],
         "instructions": instructions.strip(),
@@ -856,6 +954,49 @@ async def speak(api_key, agent, collection_id, instructions, payload, conversati
     return "".join(text) or "Model nije vratio tekst.", usage
 
 
+async def demo_reply(conn, person, question: str):
+    words = [word for word in question.lower().split() if len(word) > 3][:8]
+    rows = await conn.fetch(
+        """
+        SELECT title, section, extracted_text
+        FROM documents
+        WHERE company_id = $1 AND (visibility = 'COMPANY' OR owner_id = $2)
+        ORDER BY created_at DESC
+        """,
+        person["companyId"],
+        person["userId"],
+    )
+    snippets = []
+    for row in rows:
+        body = row["extracted_text"] or ""
+        lowered = body.lower()
+        if words and not any(word in lowered for word in words):
+            continue
+        snippets.append((row["title"], row["section"], " ".join(body.split())[:360]))
+        if len(snippets) == 4:
+            break
+    parts = [
+        "Ovo je lokalna simulacija. Mreža nije pozvana jer API ključ nije postavljen.",
+        "",
+        "Pitanje: " + question.strip(),
+    ]
+    if not snippets:
+        parts += ["", "U dokumentima kompanije nema isječka koji bih mogao citirati."]
+    else:
+        parts += ["", "Izdvojeni tekst, označen kao lokalni:"]
+        for index, (title, section, text) in enumerate(snippets, start=1):
+            parts += ["", f"{index}. {title} ({section})", text]
+        parts += ["", "Gornji isječci su iz dokumenata ove kompanije, ne iz xAI kolekcije."]
+    text = "\n".join(parts)
+    return text, {
+        "input": len(question),
+        "output": len(text),
+        "cached": 0,
+        "total": len(question) + len(text),
+        "ticks": len(text) * 15 * 10_000,
+    }
+
+
 @app.get("/v1/documents")
 async def list_documents(person: dict = Depends(viewer)):
     async with app.state.pool.acquire() as conn:
@@ -880,6 +1021,7 @@ async def list_documents(person: dict = Depends(viewer)):
             "syncError": row["sync_error"],
             "ownerId": row["owner_id"],
             "ownerName": row["owner_name"],
+            "companyId": person["companyId"],
             "createdAt": row["created_at"],
         }
         for row in rows
@@ -1084,7 +1226,54 @@ async def costs(range: str = "month", person: dict = Depends(viewer)):
             person["companyId"],
             since,
         )
-    return {"range": range, "totals": dict(totals)}
+        people = await conn.fetch(
+            """
+            SELECT r.user_id AS id, COALESCE(u.name, 'Nepoznat korisnik') AS name,
+                   COALESCE(SUM(r.cost_ticks), 0) AS ticks, COALESCE(SUM(r.total_tokens), 0) AS tokens
+            FROM usage_records r
+            LEFT JOIN users u ON u.id = r.user_id
+            WHERE r.company_id = $1 AND r.created_at >= $2
+            GROUP BY r.user_id, u.name
+            ORDER BY ticks DESC
+            """,
+            person["companyId"],
+            since,
+        )
+        agents = await conn.fetch(
+            """
+            SELECT COALESCE(r.agent_id, '') AS id,
+                   CASE WHEN a.id IS NULL THEN 'Obrisan agent' ELSE a.name END AS name,
+                   COALESCE(SUM(r.cost_ticks), 0) AS ticks, COALESCE(SUM(r.total_tokens), 0) AS tokens
+            FROM usage_records r
+            LEFT JOIN agents a ON a.id = r.agent_id
+            WHERE r.company_id = $1 AND r.created_at >= $2
+            GROUP BY r.agent_id, a.id, a.name
+            ORDER BY ticks DESC
+            """,
+            person["companyId"],
+            since,
+        )
+        models = await conn.fetch(
+            """
+            SELECT r.model AS id, r.model AS name,
+                   COALESCE(SUM(r.cost_ticks), 0) AS ticks, COALESCE(SUM(r.total_tokens), 0) AS tokens
+            FROM usage_records r
+            WHERE r.company_id = $1 AND r.created_at >= $2
+            GROUP BY r.model
+            ORDER BY ticks DESC
+            """,
+            person["companyId"],
+            since,
+        )
+    def slices(rows):
+        return [{"id": row["id"], "name": row["name"], "ticks": row["ticks"], "tokens": row["tokens"]} for row in rows]
+    return {
+        "range": range,
+        "totals": dict(totals),
+        "people": slices(people),
+        "agents": slices(agents),
+        "models": slices(models),
+    }
 
 
 @app.get("/v1/keys")
@@ -1267,9 +1456,12 @@ def schedule_json(row) -> dict:
         "prompt": row["prompt"],
         "weekdays": row["weekdays"],
         "minuteOfDay": row["minute_of_day"],
+        "companyId": row["company_id"],
+        "ownerId": row["owner_id"],
         "enabled": bool(row["enabled"]),
         "lastRunAt": row["last_run_at"],
         "lastError": row["last_error"],
+        "createdAt": row["created_at"],
     }
 
 
@@ -1310,7 +1502,8 @@ async def create_schedule(body: ScheduleBody, person: dict = Depends(viewer)):
             1 if body.enabled else 0,
             stamp,
         )
-    return {"id": schedule_id}
+        row = await conn.fetchrow("SELECT * FROM agent_schedules WHERE id = $1", schedule_id)
+    return schedule_json(row)
 
 
 @app.delete("/v1/schedules/{schedule_id}")
@@ -1332,4 +1525,273 @@ async def directory(person: dict = Depends(viewer)):
     agents = await list_agents(person)
     async with app.state.pool.acquire() as conn:
         company = await conn.fetchrow("SELECT name FROM companies WHERE id = $1", person["companyId"])
-    return {"companyName": company["name"], "agents": agents}
+        people = await conn.fetch(
+            "SELECT id, name, email, role FROM users WHERE company_id = $1 ORDER BY name",
+            person["companyId"],
+        )
+    return {
+        "companyName": company["name"],
+        "people": [{"id": row["id"], "name": row["name"], "email": row["email"], "role": row["role"]} for row in people],
+        "agents": agents,
+    }
+
+
+@app.get("/v1/invitations")
+async def list_invitations(person: dict = Depends(viewer)):
+    admin(person)
+    async with app.state.pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, email, role, expires_at FROM invitations
+            WHERE company_id = $1 AND used_at IS NULL AND expires_at > $2
+            ORDER BY created_at DESC
+            """,
+            person["companyId"],
+            security.now(),
+        )
+    return [
+        {"id": row["id"], "email": row["email"], "role": row["role"], "expiresAt": row["expires_at"]}
+        for row in rows
+    ]
+
+
+@app.get("/v1/invitations/preview")
+async def preview_invitation(token: str):
+    async with app.state.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT i.email, i.role, c.name AS company_name
+            FROM invitations i JOIN companies c ON c.id = i.company_id
+            WHERE i.token_hash = $1 AND i.used_at IS NULL AND i.expires_at > $2
+            """,
+            security.sha256_hex(token.strip()),
+            security.now(),
+        )
+    if not row:
+        fail(400, "Pozivnica je istekla ili je već iskorištena.")
+    return {"companyName": row["company_name"], "email": row["email"], "role": row["role"]}
+
+
+@app.patch("/v1/schedules/{schedule_id}")
+async def patch_schedule(schedule_id: str, body: SchedulePatch, person: dict = Depends(viewer)):
+    async with app.state.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT * FROM agent_schedules WHERE company_id = $1 AND owner_id = $2 AND id = $3",
+            person["companyId"],
+            person["userId"],
+            schedule_id,
+        )
+        if not row:
+            fail(404, "Nije pronađeno.")
+        enabled = row["enabled"] if body.enabled is None else (1 if body.enabled else 0)
+        last_run = security.now() if body.markRan else row["last_run_at"]
+        last_error = body.lastError if body.markRan else row["last_error"]
+        await conn.execute(
+            """
+            UPDATE agent_schedules
+            SET enabled = $1, last_run_at = $2, last_error = $3, updated_at = $4
+            WHERE id = $5
+            """,
+            enabled,
+            last_run,
+            last_error,
+            security.now(),
+            schedule_id,
+        )
+        saved = await conn.fetchrow("SELECT * FROM agent_schedules WHERE id = $1", schedule_id)
+    return schedule_json(saved)
+
+
+@app.get("/v1/mcp")
+async def list_mcp(agentId: str | None = None, person: dict = Depends(viewer)):
+    async with app.state.pool.acquire() as conn:
+        if agentId:
+            await visible_agent(conn, person, agentId)
+            rows = await conn.fetch(
+                "SELECT * FROM mcp_servers WHERE company_id = $1 AND agent_id = $2 ORDER BY label",
+                person["companyId"],
+                agentId,
+            )
+        else:
+            admin(person)
+            rows = await conn.fetch(
+                "SELECT * FROM mcp_servers WHERE company_id = $1 AND agent_id IS NULL ORDER BY label",
+                person["companyId"],
+            )
+    return [
+        {
+            "id": row["id"],
+            "label": row["label"],
+            "url": row["url"],
+            "detail": row["description"],
+            "allowed": row["allowed_tools"],
+            "hasAuthorization": row["authorization_blob"] is not None,
+        }
+        for row in rows
+    ]
+
+
+@app.put("/v1/mcp")
+async def save_mcp(body: MCPBody, person: dict = Depends(viewer)):
+    async with app.state.pool.acquire() as conn:
+        if body.agentId:
+            current = await visible_agent(conn, person, body.agentId)
+            if current["owner_id"] != person["userId"] and not (person["isAdmin"] and current["visibility"] == "COMPANY"):
+                fail(400, "Samo vlasnik ili administrator može mijenjati MCP ovog agenta.")
+        else:
+            admin(person)
+        key = await security.master_key(conn)
+        existing = await conn.fetch(
+            "SELECT id, label, authorization_blob FROM mcp_servers WHERE company_id = $1 AND agent_id IS NOT DISTINCT FROM $2",
+            person["companyId"],
+            body.agentId,
+        )
+        kept = {row["label"]: row["authorization_blob"] for row in existing}
+        kept_by_id = {row["id"]: row["authorization_blob"] for row in existing}
+        async with conn.transaction():
+            await conn.execute(
+                "DELETE FROM mcp_servers WHERE company_id = $1 AND agent_id IS NOT DISTINCT FROM $2",
+                person["companyId"],
+                body.agentId,
+            )
+            for item in body.servers:
+                label = str(item.get("label", "")).strip()[:40]
+                url = str(item.get("url", "")).strip()
+                if not label or not url.startswith("https://"):
+                    fail(400, "MCP mora imati oznaku i https adresu.")
+                secret = str(item.get("authorization") or "").strip()
+                if item.get("dropAuthorization"):
+                    blob = None
+                elif secret:
+                    blob = security.seal(key, secret)
+                else:
+                    blob = kept_by_id.get(str(item.get("id") or "")) or kept.get(label)
+                allowed = str(item.get("allowed") or "")[:500]
+                await conn.execute(
+                    """
+                    INSERT INTO mcp_servers (
+                        id, company_id, agent_id, label, url, description, allowed_tools, authorization_blob, created_at
+                    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                    """,
+                    security.new_id(),
+                    person["companyId"],
+                    body.agentId,
+                    label,
+                    url[:300],
+                    str(item.get("detail") or "")[:200],
+                    allowed,
+                    blob,
+                    security.now(),
+                )
+    return await list_mcp(body.agentId, person)
+
+
+@app.get("/v1/company/logo")
+async def company_logo(person: dict = Depends(viewer)):
+    async with app.state.pool.acquire() as conn:
+        data = await conn.fetchval("SELECT logo_data FROM companies WHERE id = $1", person["companyId"])
+    if not data:
+        fail(404, "Nije pronađeno.")
+    return Response(content=bytes(data), media_type="application/octet-stream")
+
+
+@app.put("/v1/company/logo")
+async def set_company_logo(request: Request, person: dict = Depends(viewer)):
+    admin(person)
+    data = await request.body()
+    if len(data) > 4 * 1024 * 1024:
+        fail(400, "Logo je veći od 4 MB.")
+    if not (data.startswith(b"\x89PNG") or data.startswith(b"\xff\xd8\xff")):
+        fail(400, "Fajl nije slika.")
+    async with app.state.pool.acquire() as conn:
+        await conn.execute("UPDATE companies SET logo_data = $1 WHERE id = $2", data, person["companyId"])
+    return {"ok": True}
+
+
+@app.delete("/v1/company/logo")
+async def clear_company_logo(person: dict = Depends(viewer)):
+    admin(person)
+    async with app.state.pool.acquire() as conn:
+        await conn.execute("UPDATE companies SET logo_data = NULL WHERE id = $1", person["companyId"])
+    return {"ok": True}
+
+
+@app.get("/v1/agents/{agent_id}/avatar")
+async def agent_avatar(agent_id: str, person: dict = Depends(viewer)):
+    async with app.state.pool.acquire() as conn:
+        await visible_agent(conn, person, agent_id)
+        data = await conn.fetchval(
+            "SELECT avatar_data FROM agents WHERE company_id = $1 AND id = $2",
+            person["companyId"],
+            agent_id,
+        )
+    if not data:
+        fail(404, "Nije pronađeno.")
+    return Response(content=bytes(data), media_type="application/octet-stream")
+
+
+@app.put("/v1/agents/{agent_id}/avatar")
+async def set_agent_avatar(agent_id: str, request: Request, person: dict = Depends(viewer)):
+    data = await request.body()
+    if len(data) > 4 * 1024 * 1024:
+        fail(400, "Slika je veća od 4 MB.")
+    if not (data.startswith(b"\x89PNG") or data.startswith(b"\xff\xd8\xff")):
+        fail(400, "Fajl nije slika.")
+    async with app.state.pool.acquire() as conn:
+        current = await visible_agent(conn, person, agent_id)
+        if current["owner_id"] != person["userId"] and not (person["isAdmin"] and current["visibility"] == "COMPANY"):
+            fail(400, "Samo vlasnik ili administrator može mijenjati ovog agenta.")
+        await conn.execute(
+            "UPDATE agents SET avatar_data = $1 WHERE company_id = $2 AND id = $3",
+            data,
+            person["companyId"],
+            agent_id,
+        )
+    return {"ok": True}
+
+
+@app.delete("/v1/agents/{agent_id}/avatar")
+async def clear_agent_avatar(agent_id: str, person: dict = Depends(viewer)):
+    async with app.state.pool.acquire() as conn:
+        current = await visible_agent(conn, person, agent_id)
+        if current["owner_id"] != person["userId"] and not (person["isAdmin"] and current["visibility"] == "COMPANY"):
+            fail(400, "Samo vlasnik ili administrator može mijenjati ovog agenta.")
+        await conn.execute(
+            "UPDATE agents SET avatar_data = NULL WHERE company_id = $1 AND id = $2",
+            person["companyId"],
+            agent_id,
+        )
+    return {"ok": True}
+
+
+@app.post("/v1/collections")
+async def create_collection(person: dict = Depends(viewer)):
+    admin(person)
+    async with app.state.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT name, collection_id, management_key_blob FROM companies WHERE id = $1",
+            person["companyId"],
+        )
+        if row["collection_id"]:
+            return {"collectionId": row["collection_id"]}
+        key = await security.master_key(conn)
+        management = security.open_secret(key, row["management_key_blob"])
+        if not management:
+            fail(400, "Management ključ nije postavljen.")
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                "https://management-api.x.ai/v1/collections",
+                headers={"Authorization": f"Bearer {management}"},
+                json={"collection_name": row["name"]},
+            )
+        if response.status_code >= 300:
+            fail(400, "Kolekcija nije napravljena.")
+        identifier = response.json().get("collection_id")
+        if not identifier:
+            fail(400, "Kolekcija nije napravljena.")
+        await conn.execute(
+            "UPDATE companies SET collection_id = $1 WHERE id = $2",
+            identifier,
+            person["companyId"],
+        )
+    return {"collectionId": identifier}
