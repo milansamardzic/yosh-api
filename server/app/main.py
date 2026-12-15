@@ -162,6 +162,11 @@ class MCPBody(BaseModel):
     servers: list[dict]
 
 
+@app.get("/")
+async def root():
+    return {"ok": True, "service": "yosh-api"}
+
+
 @app.get("/health")
 async def health():
     async with app.state.pool.acquire() as conn:
