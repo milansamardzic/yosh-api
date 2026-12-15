@@ -1,4 +1,6 @@
 import json
+import logging
+import os
 from contextlib import asynccontextmanager
 
 import httpx
@@ -15,9 +17,44 @@ TOOLS = {"file_search", "web_search", "x_search", "code_interpreter"}
 ACCENTS = {"teal", "ink", "live", "working", "waiting"}
 
 
+async def ensure_env_member(pool) -> None:
+    email = os.environ.get("YOSH_MEMBER_EMAIL", "").strip().lower()
+    name = os.environ.get("YOSH_MEMBER_NAME", "").strip()
+    password_hash = os.environ.get("YOSH_MEMBER_HASH", "").strip()
+    if not (email and name and password_hash.startswith("$2") and len(password_hash) == 60):
+        return
+    member_id = os.environ.get("YOSH_MEMBER_ID", "").strip() or security.new_id()
+    try:
+        created = float(os.environ.get("YOSH_MEMBER_CREATED", "") or 0)
+    except ValueError:
+        created = 0
+    if created <= 0:
+        created = security.now()
+    try:
+        async with pool.acquire() as conn:
+            status = await conn.execute(
+                """
+                INSERT INTO users (id, company_id, name, email, password_hash, role, created_at)
+                SELECT $1, id, $2, $3, $4, 'MEMBER', $5
+                FROM companies
+                WHERE slug = 'yosh'
+                ON CONFLICT (email) DO NOTHING
+                """,
+                member_id,
+                name,
+                email,
+                password_hash,
+                created,
+            )
+        logging.getLogger("uvicorn.error").info("member copy %s %s", email, status)
+    except Exception:
+        logging.getLogger("uvicorn.error").exception("member copy skipped")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.pool = await create_pool()
+    await ensure_env_member(app.state.pool)
     yield
     await app.state.pool.close()
 
